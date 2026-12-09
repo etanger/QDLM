@@ -1,0 +1,12 @@
+{
+  "method": "dlm_sandwich_gptq",
+  "stage": "w123",
+  "stage1_target_average_bits": 2.375,
+  "final_target_average_bits": 2.0,
+  "num_w3_layers": 12,
+  "score_file": null,
+  "score_weight": 0.0,
+  "max_center_shift": 0.0,
+  "min_edge_layers": 6,
+  "plan_output": "/workspace/hdd/users/zwang97/QDLM/results/mixed_precision/dlm_sandwich_w123_avg2_middle12_plan.json"
+}
