@@ -1,7 +1,7 @@
 """Independent avg2 W1/W2/W3 calibration and paired Humming evaluation.
 
-The fixed allocation is W1 at blocks 0-5/26-31, W2 at 6-9/22-25,
-and W3 at 10-21. Full mode replays all saved 57 x 80 MMLU prompts.
+The selected configuration uses either 12/8/12 or 8/16/8 W1/W2/W3 blocks.
+Full mode replays all saved 57 x 80 MMLU prompts.
 Smoke mode measures three saved prompts and does not compute accuracy.
 Existing W2/W3 caches, scripts, quantizers, and generation code are untouched.
 """
@@ -29,15 +29,21 @@ ROOT, HDD = sample.ROOT, sample.HDD
 CONFIG = ROOT / "configs/qdlm_sandwich_w123_avg2_middle12.json"
 VARIANTS = ("fp16", "sandwich_w123")
 BITS = (1,) * 6 + (2,) * 4 + (3,) * 12 + (2,) * 4 + (1,) * 6
+MIDDLE8_BITS = (1,) * 4 + (2,) * 8 + (3,) * 8 + (2,) * 8 + (1,) * 4
+SUPPORTED_ALLOCATIONS = {BITS: "middle12", MIDDLE8_BITS: "middle8"}
 MODULES = {"attn_out": (4096, 4096), "ff_proj": (4096, 12288),
            "up_proj": (4096, 12288), "ff_out": (12288, 4096)}
 SETUP = {"tasks": "mmlu_generative", "num_fewshot": 5, "limit": 80,
          "steps": 128, "gen_length": 64, "block_length": 64}
 
 
-def check_specs(specs):
-    if len(specs) != 128 or Counter(s["bits"] for s in specs) != {1: 48, 2: 32, 3: 48}:
-        raise ValueError("Expected exactly 48 W1, 32 W2 and 48 W3 linears")
+def check_specs(specs, bits=BITS):
+    bits = tuple(bits)
+    if bits not in SUPPORTED_ALLOCATIONS:
+        raise ValueError("Unsupported avg2 layer allocation")
+    expected_counts = {bit: count * 4 for bit, count in Counter(bits).items()}
+    if len(specs) != 128 or Counter(s["bits"] for s in specs) != expected_counts:
+        raise ValueError(f"Quantized linear histogram must match the configuration: {expected_counts}")
     if len({s["name"] for s in specs}) != 128:
         raise ValueError("Duplicate quantized module names")
     layers = {}
@@ -46,7 +52,7 @@ def check_specs(specs):
         if not match or not 0 <= int(match[2]) < 32:
             raise ValueError(f"Unknown quantized module: {spec['name']}")
         layer = int(match[2])
-        if spec["bits"] != BITS[layer] or spec["group_size"] != 128:
+        if spec["bits"] != bits[layer] or spec["group_size"] != 128:
             raise ValueError(f"Wrong avg2 allocation: {spec}")
         if MODULES.get(match[3]) != (spec["infeatures"], spec["outfeatures"]):
             raise ValueError("Unexpected selected module name or dimensions")
@@ -73,11 +79,14 @@ def validate_config(path):
     spec.loader.exec_module(module)
     config = module.load_sandwich_config(path)
     plan = module.build_sandwich_plan(config=config, layer_weights=[1] * 32)
-    if tuple(plan.current_bits) != BITS or plan.current_average_bits != 2.0:
-        raise ValueError("This runner requires the 12 W1 / 8 W2 / 12 W3 middle-12 allocation")
+    bits = tuple(plan.current_bits)
+    if bits not in SUPPORTED_ALLOCATIONS or plan.current_average_bits != 2.0:
+        raise ValueError("Use the middle-12 (12/8/12) or middle-8 (8/16/8) avg2 allocation")
+    return bits
 
 
 def identity(model, config):
+    bits = validate_config(config)
     sources = [Path(__file__), config, ROOT / "tools/qdlm_humming_avg2_backend.py",
                ROOT / "tools/bench_humming_samples.py", ROOT / "tools/bench_humming_full.py",
                ROOT / "tools/qdlm_benchmark_core.py", ROOT / "tools/qdlm_flute_backend.py"]
@@ -90,8 +99,9 @@ def identity(model, config):
             model_files.append([path.name, info.st_size, info.st_mtime_ns])
     if not model_files:
         raise ValueError("No source model files found")
-    return {"format": "qdlm_humming_avg2_middle12_v1", "model": str(Path(model).resolve()),
-            "model_files": model_files, "layer_bits": list(BITS),
+    return {"format": "qdlm_humming_avg2_configured_v2", "model": str(Path(model).resolve()),
+            "model_files": model_files, "layer_bits": list(bits),
+            "allocation": SUPPORTED_ALLOCATIONS[bits],
             "source_sha256": {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                               for p in sources},
             "humming_revision": sample.HUMMING_REV,
@@ -101,7 +111,11 @@ def identity(model, config):
 
 def cache_path(cache_identity):
     digest = hashlib.sha256(json.dumps(cache_identity, sort_keys=True).encode()).hexdigest()[:24]
-    return HDD / "cache/gptq_avg2_middle12" / f"sandwich_w123_{digest}.pt"
+    bits = tuple(cache_identity["layer_bits"])
+    allocation = SUPPORTED_ALLOCATIONS[bits]
+    if cache_identity["allocation"] != allocation:
+        raise ValueError("Cache allocation label does not match its layer bits")
+    return HDD / "cache" / f"gptq_avg2_{allocation}" / f"sandwich_w123_{digest}.pt"
 
 
 def selected_cases(cases, mode):
@@ -150,7 +164,10 @@ def validate_rows(cases, rows, repeats, mode):
     return shards, seen
 
 
-def summarize(cases, rows, repeats, mode):
+def summarize(cases, rows, repeats, mode, bits=BITS):
+    bits = tuple(bits)
+    if bits not in SUPPORTED_ALLOCATIONS:
+        raise ValueError("Unsupported summary allocation")
     shards, seen = validate_rows(cases, rows, repeats, mode)
     by_device, by_task = {}, {}
     for gpu, shard in shards.items():
@@ -177,7 +194,8 @@ def summarize(cases, rows, repeats, mode):
             values["speedup"] = values["fp16"] / values[VARIANTS[1]]
     return {"quant_backend": "humming", "variant": VARIANTS[1], "mode": mode,
             "paired_prompts": len(cases), "timing_rows": len(rows), "repeats": repeats,
-            "layer_bits": list(BITS), "selected_weight_average_bits": 2.0,
+            "layer_bits": list(bits), "allocation": SUPPORTED_ALLOCATIONS[bits],
+            "selected_weight_average_bits": 2.0,
             "latency": {"aggregation": "ratio of sums of paired per-prompt medians",
                         "by_device": by_device, "combined": combined, "by_task": by_task},
             "timing_note": "Same-GPU pairs; excludes loading, calibration, conversion and warmup. Summed request latency is not job wall time.",
@@ -201,7 +219,7 @@ def load_payload(args, torch):
     payload = torch.load(meta["cache"], map_location="cpu", weights_only=True, mmap=True)
     if payload["identity"] != meta["cache_identity"]:
         raise ValueError("Stale or incompatible avg2 cache")
-    check_specs(payload["specs"])
+    check_specs(payload["specs"], bits=meta["cache_identity"]["layer_bits"])
     packed = payload["packed_validation"]
     if packed["status"] != "pass" or packed["quantized_weight_average_bits"] != 2.0:
         raise ValueError("Packed weight validation failed")
@@ -282,7 +300,7 @@ def prepare(args):
         specs.append(dict(name=name, bits=module.bits, infeatures=module.infeatures,
                           outfeatures=module.outfeatures, group_size=module.group_size,
                           has_bias=module.bias is not None))
-    check_specs(specs)
+    check_specs(specs, bits=meta["cache_identity"]["layer_bits"])
     packed = qmodel._sandwich_packed_summary
     if packed["status"] != "pass" or packed["quantized_weight_average_bits"] != 2.0:
         raise ValueError("Packed avg2 validation failed")
@@ -444,7 +462,7 @@ def worker(args):
 
 
 def score(args):
-    metadata(args)
+    meta = metadata(args)
     if args.mode != "full":
         raise ValueError("Smoke mode does not compute accuracy")
     sys.path.insert(0, str(ROOT / "lm-evaluation-harness"))
@@ -454,7 +472,8 @@ def score(args):
     from benchmark_sandwich import request_key
     cases = read_jsonl(args.output / "prompts.jsonl")
     rows = read_jsonl(args.output / "timings.jsonl")
-    summary = summarize(cases, rows, args.repeats, args.mode)
+    summary = summarize(cases, rows, args.repeats, args.mode,
+                        bits=meta["cache_identity"]["layer_bits"])
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     by_id = {c["case_id"]: c for c in cases}
     accuracies = {}
@@ -535,7 +554,8 @@ def stop_children(children):
 def launch(args):
     import fcntl
     from bench_flute_shape_ab import gpu_state, try_lock
-    validate_config(args.config)
+    bits = validate_config(args.config)
+    print(f"Allocation: {SUPPORTED_ALLOCATIONS[bits]} | blocks by bit: {dict(Counter(bits))} | average selected weight bits: 2.0", flush=True)
     source = json.loads((args.source / "metadata.json").read_text())
     done = json.loads((args.source / "complete.json").read_text())
     if done.get("status") != "pass" or done.get("paired_prompts") != 4560:
@@ -644,7 +664,8 @@ def launch(args):
             if finished["paired_prompts"] != len(shard) or finished["repeats"] != args.repeats:
                 raise ValueError("Worker completion count mismatch")
             rows.extend(read_jsonl(args.output / f"gpu{gpu}/timings.jsonl"))
-        summary = summarize(cases, rows, args.repeats, args.mode)
+        summary = summarize(cases, rows, args.repeats, args.mode,
+                            bits=cache_identity["layer_bits"])
         summary["gpu_job_wall_seconds_including_loading_and_warmup"] = time.perf_counter() - started
         with (args.output / "timings.jsonl").open("x") as handle:
             for row in rows:

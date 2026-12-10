@@ -1,4 +1,5 @@
 """CPU integrity checks for avg2 allocation, paired timing and packed state."""
+from collections import Counter
 import math
 from pathlib import Path
 import tempfile
@@ -6,12 +7,17 @@ import unittest
 
 import bench_humming_avg2 as bench
 
+CONFIG12 = bench.ROOT / "configs/qdlm_sandwich_w123_avg2_middle12.json"
+CONFIG8 = bench.ROOT / "configs/qdlm_sandwich_w123_avg2_middle8.json"
+BITS12 = (1,) * 6 + (2,) * 4 + (3,) * 12 + (2,) * 4 + (1,) * 6
+BITS8 = (1,) * 4 + (2,) * 8 + (3,) * 8 + (2,) * 8 + (1,) * 4
 
-def specs():
+
+def specs(bits=BITS12):
     return [{"name": f"model.transformer.blocks.{layer}.{name}",
-             "bits": bits, "infeatures": k, "outfeatures": n,
+             "bits": bit, "infeatures": k, "outfeatures": n,
              "group_size": 128, "has_bias": False}
-            for layer, bits in enumerate(bench.BITS)
+            for layer, bit in enumerate(bits)
             for name, (k, n) in bench.MODULES.items()]
 
 
@@ -34,12 +40,11 @@ def rows(selected, repeats=1):
 
 class Avg2IntegrityTests(unittest.TestCase):
     def test_exact_configuration_and_module_coverage(self):
-        bench.validate_config(bench.CONFIG)
+        self.assertEqual(bench.validate_config(CONFIG12), BITS12)
         bench.check_specs(specs())
-        self.assertEqual(sum(bench.BITS), 64)
-        for config in ("qdlm_sandwich_w123_avg2.json", "qdlm_sandwich_w13_avg2.json"):
-            with self.assertRaises(ValueError):
-                bench.validate_config(bench.ROOT / "configs" / config)
+        self.assertEqual(sum(BITS12), 64)
+        with self.assertRaises(ValueError):
+            bench.validate_config(bench.ROOT / "configs/qdlm_sandwich_w13_avg2.json")
         for edit in (lambda s: s[0].update(name="model.transformer.blocks.0.att_proj"),
                      lambda s: s[0].update(infeatures=2048),
                      lambda s: s[0].update(group_size=64),
@@ -54,6 +59,25 @@ class Avg2IntegrityTests(unittest.TestCase):
         value[0]["bits"], value[40]["bits"] = value[40]["bits"], value[0]["bits"]
         with self.assertRaises(ValueError):
             bench.check_specs(value)
+
+    def test_middle8_exact_plan_histogram_and_opposite_allocation_rejection(self):
+        self.assertEqual(bench.validate_config(CONFIG8), BITS8)
+        # The earlier generic w123 config describes the same middle8 plan.
+        self.assertEqual(bench.validate_config(
+            bench.ROOT / "configs/qdlm_sandwich_w123_avg2.json"), BITS8)
+        self.assertEqual(Counter(s["bits"] for s in specs(BITS8)), {1: 32, 2: 64, 3: 32})
+        self.assertEqual(Counter(s["bits"] for s in specs(BITS12)), {1: 48, 2: 32, 3: 48})
+        for bits in (BITS8, BITS12):
+            bench.check_specs(specs(bits), bits=bits)
+            self.assertEqual(sum(bits), 64)
+        for actual, expected in ((BITS8, BITS12), (BITS12, BITS8)):
+            with self.assertRaises(ValueError):
+                bench.check_specs(specs(actual), bits=expected)
+        value = specs(BITS8)
+        # Keep the W1/W2/W3 histogram while moving one protected linear.
+        value[0]["bits"], value[48]["bits"] = value[48]["bits"], value[0]["bits"]
+        with self.assertRaises(ValueError):
+            bench.check_specs(value, bits=BITS8)
 
     def test_full_selection_is_4560_and_smoke_is_stable(self):
         original = cases()
@@ -78,6 +102,18 @@ class Avg2IntegrityTests(unittest.TestCase):
         for metric in ("generation_seconds", "request_seconds"):
             self.assertEqual(result["latency"]["combined"][metric]["speedup"], 2.0)
         self.assertEqual(set(result["latency"]["by_device"]), {"physical_gpu_2", "physical_gpu_3"})
+
+    def test_summary_uses_requested_allocation_without_changing_default(self):
+        selected = bench.selected_cases(cases(), "smoke")
+        measurements = rows(selected)
+        for bits in (BITS8, BITS12):
+            result = bench.summarize(selected, measurements, 1, "smoke", bits=bits)
+            self.assertEqual(result["layer_bits"], list(bits))
+            self.assertEqual(result["allocation"], "middle8" if bits == BITS8 else "middle12")
+            self.assertEqual(result["selected_weight_average_bits"], 2.0)
+            self.assertEqual(result["latency"]["combined"]["request_seconds"]["speedup"], 2.0)
+        default = bench.summarize(selected, measurements, 1, "smoke")
+        self.assertEqual(default["layer_bits"], list(BITS12))
 
     def test_median_timing_and_invalid_payload_rejection(self):
         selected = bench.selected_cases(cases(), "smoke")
@@ -125,12 +161,20 @@ class Avg2IntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp)
             (model / "config.json").write_text("{}")
-            first = bench.identity(model, bench.CONFIG)
-            second = bench.identity(model, bench.CONFIG)
+            first = bench.identity(model, CONFIG12)
+            second = bench.identity(model, CONFIG12)
             self.assertEqual(first, second)
             self.assertIn("gptq_avg2_middle12", str(bench.cache_path(first)))
+            middle8 = bench.identity(model, CONFIG8)
+            self.assertEqual(first["layer_bits"], list(BITS12))
+            self.assertEqual(middle8["layer_bits"], list(BITS8))
+            self.assertIn("gptq_avg2_middle8", str(bench.cache_path(middle8)))
+            self.assertNotEqual(first, middle8)
+            self.assertNotEqual(bench.cache_path(first), bench.cache_path(middle8))
+            with self.assertRaises(ValueError):
+                bench.cache_path(dict(middle8, allocation="middle12"))
             (model / "model.py").write_text("value = 1\n")
-            changed = bench.identity(model, bench.CONFIG)
+            changed = bench.identity(model, CONFIG12)
             self.assertNotEqual(bench.cache_path(first), bench.cache_path(changed))
             self.assertIn("tools/qdlm_humming_avg2_backend.py", first["source_sha256"])
         self.assertIs(bench.sample.cache_identity, old_function)
